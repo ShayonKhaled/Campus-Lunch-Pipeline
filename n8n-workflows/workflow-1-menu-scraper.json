@@ -86,7 +86,7 @@
 		},
 		{
 			"parameters": {
-				"jsCode": "const htmlBody = $input.all()[0].json.html || '';\nif (!htmlBody) throw new Error('No HTML body found in email.');\n\nconst hrefPattern = /href=\"(https:\\/\\/kyotogakuen1-my\\.sharepoint\\.com[^\"]+)\"/gi;\nconst links = [];\nlet match;\nwhile ((match = hrefPattern.exec(htmlBody)) !== null) {\n  links.push({ url: match[1], index: match.index });\n}\n\nif (links.length === 0) {\n  throw new Error('No SharePoint links found.');\n}\n\n// Check surrounding context around each link to identify campus.\n// We check AFTER the href too because the Halal link text (\"ハラルフレンドリー...\")\n// comes after its href, and we need \"ハラル\" to exclude it from Uzumasa.\nfunction getSurrounding(html, idx, before, after) {\n  var s = Math.max(0, idx - before);\n  var e = Math.min(html.length, idx + after);\n  return html.substring(s, e);\n}\n\nfunction isHalal(ctx) {\n  return ctx.indexOf('ハラル') !== -1 || ctx.indexOf('Halal') !== -1;\n}\n\n// Uzumasa: prefer English keyword (\"Uzumasa\"), fall back to Japanese (\"太秦\").\n// Exclude the Halal-friendly link whose context touches the Uzumasa header.\nvar uzumasaLink = null;\nfor (var pass = 0; pass < 2 && !uzumasaLink; pass++) {\n  var keyword = pass === 0 ? 'Uzumasa' : '太秦';\n  for (var i = 0; i < links.length && !uzumasaLink; i++) {\n    var ctx = getSurrounding(htmlBody, links[i].index, 200, 100);\n    if (ctx.indexOf(keyword) !== -1 && !isHalal(ctx)) {\n      uzumasaLink = links[i];\n    }\n  }\n}\n\nif (!uzumasaLink) {\n  throw new Error('No Uzumasa campus link found in email.');\n}\n\n// SharePoint hands the weekly menus out as viewer links\n// (\":b:/r/…/onedrive.aspx?id=…\"), and \"?download=1\" on those returns the\n// OneDrive page instead of the file. download.aspx with the server-relative path\n// is the endpoint that actually serves the PDF, so hand the fetcher that. Guest\n// links (\":b:/g/…\", used for the Halal menus) are left exactly as they are.\nfunction toDownloadUrl(u) {\n  // n8n's Code sandbox has no URL/URLSearchParams, so parse by hand: a viewer\n  // link's own \"id\" query parameter is the server-relative path of the file.\n  var m = u.match(/^https:\\/\\/([^/]+)\\/(?:.*\\/)?personal\\/([^/]+)\\/.+?[?&]id=([^&]+)/i);\n  if (!m) return u;\n  return 'https://' + m[1] + '/personal/' + m[2] +\n    '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(decodeURIComponent(m[3]));\n}\n\nreturn [\n  { pdfUrl: toDownloadUrl(uzumasaLink.url), campus: 'Uzumasa' },\n];"
+				"jsCode": "// --- Manual ingest path (webhook) -------------------------------------------\n// The weekly email is not always sent. When it is missing, feed this pipeline a\n// SharePoint link instead of re-doing the extraction by hand:\n//\n//   curl -X POST http://192.168.40.53:5678/webhook/ingest-uzumasa \\\n//        -H 'Content-Type: application/json' \\\n//        -d '{\"token\":\"wfl-ingest-7f3a91c2\",\"url\":\"<sharepoint link>\"}'\n//\n// Everything downstream (fetch, Gemini extraction, parser, replace-by-date\n// insert) is untouched, so the stored rows look exactly like a normal scrape.\nconst hookBody = ($json && $json.body) || null;\nif (hookBody && hookBody.url) {\n  if (hookBody.token !== 'wfl-ingest-7f3a91c2') {\n    throw new Error('Invalid token for webhook ingest');\n  }\n\n  // Share link shapes this receives:\n  //   /shared?listurl=…&id=%2Fpersonal%2F…%2Ffile.pdf    path lives in ?id=\n  //   /:b:/r/personal/…/onedrive.aspx?id=%2Fpersonal%2F…  same, different wrapper\n  //   /:b:/g/personal/…/IQ…?e=…                           guest link, fetch as-is\n  // The download endpoint wants the server-relative path as SourceUrl.\n  function ingestParam(u, name) {\n    var m = u.match(new RegExp('[?&]' + name + '=([^&#]+)'));\n    return m ? decodeURIComponent(m[1]) : null;\n  }\n  function ingestHost(u) {\n    var m = u.match(/^https:\\/\\/([^/]+)/i);\n    return m ? m[1] : null;\n  }\n\n  var hookUrl = String(hookBody.url);\n  var hookHost = ingestHost(hookUrl);\n  var hookPath = ingestParam(hookUrl, 'id');\n  var hookSite = hookPath ? hookPath.match(/\\/personal\\/([^/]+)\\//) : null;\n  if (hookHost && hookPath && hookSite) {\n    hookUrl = 'https://' + hookHost + '/personal/' + hookSite[1] +\n      '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(hookPath);\n  }\n  return [{ json: { pdfUrl: hookUrl, campus: 'Uzumasa' } }];\n}\n// ---------------------------------------------------------------------------\n\nconst htmlBody = $input.all()[0].json.html || '';\nif (!htmlBody) throw new Error('No HTML body found in email.');\n\nconst hrefPattern = /href=\"(https:\\/\\/kyotogakuen1-my\\.sharepoint\\.com[^\"]+)\"/gi;\nconst links = [];\nlet match;\nwhile ((match = hrefPattern.exec(htmlBody)) !== null) {\n  links.push({ url: match[1], index: match.index });\n}\n\nif (links.length === 0) {\n  throw new Error('No SharePoint links found.');\n}\n\n// Check surrounding context around each link to identify campus.\n// We check AFTER the href too because the Halal link text (\"ハラルフレンドリー...\")\n// comes after its href, and we need \"ハラル\" to exclude it from Uzumasa.\nfunction getSurrounding(html, idx, before, after) {\n  var s = Math.max(0, idx - before);\n  var e = Math.min(html.length, idx + after);\n  return html.substring(s, e);\n}\n\nfunction isHalal(ctx) {\n  return ctx.indexOf('ハラル') !== -1 || ctx.indexOf('Halal') !== -1;\n}\n\n// Uzumasa: prefer English keyword (\"Uzumasa\"), fall back to Japanese (\"太秦\").\n// Exclude the Halal-friendly link whose context touches the Uzumasa header.\nvar uzumasaLink = null;\nfor (var pass = 0; pass < 2 && !uzumasaLink; pass++) {\n  var keyword = pass === 0 ? 'Uzumasa' : '太秦';\n  for (var i = 0; i < links.length && !uzumasaLink; i++) {\n    var ctx = getSurrounding(htmlBody, links[i].index, 200, 100);\n    if (ctx.indexOf(keyword) !== -1 && !isHalal(ctx)) {\n      uzumasaLink = links[i];\n    }\n  }\n}\n\nif (!uzumasaLink) {\n  throw new Error('No Uzumasa campus link found in email.');\n}\n\n// SharePoint hands the weekly menus out as viewer links\n// (\":b:/r/…/onedrive.aspx?id=…\"), and \"?download=1\" on those returns the\n// OneDrive page instead of the file. download.aspx with the server-relative path\n// is the endpoint that actually serves the PDF, so hand the fetcher that. Guest\n// links (\":b:/g/…\", used for the Halal menus) are left exactly as they are.\nfunction toDownloadUrl(u) {\n  // n8n's Code sandbox has no URL/URLSearchParams, so parse by hand: a viewer\n  // link's own \"id\" query parameter is the server-relative path of the file.\n  var m = u.match(/^https:\\/\\/([^/]+)\\/(?:.*\\/)?personal\\/([^/]+)\\/.+?[?&]id=([^&]+)/i);\n  if (!m) return u;\n  return 'https://' + m[1] + '/personal/' + m[2] +\n    '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(decodeURIComponent(m[3]));\n}\n\nreturn [\n  { pdfUrl: toDownloadUrl(uzumasaLink.url), campus: 'Uzumasa' },\n];"
 			},
 			"id": "aeb3702d-5499-496b-a0e4-92e0501e0e6a",
 			"name": "Extract PDF URL",
@@ -239,6 +239,23 @@
 				1112,
 				-128
 			]
+		},
+		{
+			"parameters": {
+				"path": "ingest-uzumasa",
+				"httpMethod": "POST",
+				"responseMode": "lastNode",
+				"options": {}
+			},
+			"id": "73a6ed76-6240-447a-b7ad-1ea09259983c",
+			"name": "Webhook (ingest)",
+			"type": "n8n-nodes-base.webhook",
+			"typeVersion": 2,
+			"position": [
+				-200,
+				300
+			],
+			"webhookId": "87e930ea-4282-4313-9de3-f5ac5b76aa6f"
 		}
 	],
 	"pinData": {},
@@ -348,6 +365,17 @@
 					}
 				]
 			]
+		},
+		"Webhook (ingest)": {
+			"main": [
+				[
+					{
+						"node": "Extract PDF URL",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
 		}
 	},
 	"active": true,
@@ -359,7 +387,7 @@
 		"timezone": "Asia/Tokyo",
 		"callerPolicy": "workflowsFromSameOwner"
 	},
-	"versionId": "cd6e1c4b-b5d7-4d7c-b502-1930aae4869b",
+	"versionId": "2d7a59af-b526-46e3-ae14-14c3b5c2b9f9",
 	"meta": {
 		"templateCredsSetupCompleted": true
 	},

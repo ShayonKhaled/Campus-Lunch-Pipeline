@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
  
 ## [Unreleased]
+### Added
+- **Feed a menu link straight into the scraper when the email is missing.** The
+  week of 2026-11-09 never arrived — nothing in the inbox, `in:anywhere`, or spam
+  for eight days — so the Saturday run re-scraped 2026-11-02..06 and the new week
+  had no data at all (the bot posted nothing on the Monday, and Tuesday's only
+  row was the monthly Halal dish). Both weekly workflows now carry a second
+  trigger that takes a SharePoint link and runs the normal pipeline — fetch,
+  Gemini extraction, parser, replace-by-date insert:
+
+  ```bash
+  curl -X POST http://192.168.40.53:5678/webhook/ingest-kameoka \
+       -H 'Content-Type: application/json' \
+       -d '{"token":"wfl-ingest-7f3a91c2","url":"<sharepoint link>"}'
+  ```
+
+  `ingest-uzumasa` for the other campus. The link may be a `/shared?…&id=…`
+  viewer URL or a `:b:/r/…` viewer URL; both are converted to the download
+  endpoint. The token is checked in the `Extract PDF URL` node and is committed
+  with the workflow — it only permits writing that campus's menu rows.
+
+### Known issue
+- On a week whose Kameoka sheet has **no Live Kitchen section**, the prompt's
+  fixed list of sections leads the model to report the ¥450 A La Carte bowl as a
+  Live Kitchen item, and it returned one Set A price as null. A webhook
+  re-scrape of such a week should be checked against the sheet; 2026-11-09 was
+  transcribed from the PDFs by hand for that reason.
+
 ### Fixed
 - **Kameoka prices were never extracted.** The prompt listed the fields the model
   must return and `price` was not among them, even though a rule further down
