@@ -32,7 +32,9 @@
 				"filters": {
 					"q": "subject:ランチメニュー newer_than:14d"
 				},
-				"options": {}
+				"options": {
+					"downloadAttachments": true
+				}
 			},
 			"id": "42ad0098-1087-4677-bbf3-47307989148c",
 			"name": "Search Gmail",
@@ -86,7 +88,7 @@
 		},
 		{
 			"parameters": {
-				"jsCode": "// --- Manual ingest path (webhook) -------------------------------------------\n// The weekly email is not always sent. When it is missing, feed this pipeline a\n// SharePoint link instead of re-doing the extraction by hand:\n//\n//   curl -X POST http://192.168.40.53:5678/webhook/ingest-uzumasa \\\n//        -H 'Content-Type: application/json' \\\n//        -d '{\"token\":\"wfl-ingest-7f3a91c2\",\"url\":\"<sharepoint link>\"}'\n//\n// Everything downstream (fetch, Gemini extraction, parser, replace-by-date\n// insert) is untouched, so the stored rows look exactly like a normal scrape.\nconst hookBody = ($json && $json.body) || null;\nif (hookBody && hookBody.url) {\n  if (hookBody.token !== 'wfl-ingest-7f3a91c2') {\n    throw new Error('Invalid token for webhook ingest');\n  }\n\n  // Share link shapes this receives:\n  //   /shared?listurl=…&id=%2Fpersonal%2F…%2Ffile.pdf    path lives in ?id=\n  //   /:b:/r/personal/…/onedrive.aspx?id=%2Fpersonal%2F…  same, different wrapper\n  //   /:b:/g/personal/…/IQ…?e=…                           guest link, fetch as-is\n  // The download endpoint wants the server-relative path as SourceUrl.\n  function ingestParam(u, name) {\n    var m = u.match(new RegExp('[?&]' + name + '=([^&#]+)'));\n    return m ? decodeURIComponent(m[1]) : null;\n  }\n  function ingestHost(u) {\n    var m = u.match(/^https:\\/\\/([^/]+)/i);\n    return m ? m[1] : null;\n  }\n\n  var hookUrl = String(hookBody.url);\n  var hookHost = ingestHost(hookUrl);\n  var hookPath = ingestParam(hookUrl, 'id');\n  var hookSite = hookPath ? hookPath.match(/\\/personal\\/([^/]+)\\//) : null;\n  if (hookHost && hookPath && hookSite) {\n    hookUrl = 'https://' + hookHost + '/personal/' + hookSite[1] +\n      '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(hookPath);\n  }\n  return [{ json: { pdfUrl: hookUrl, campus: 'Uzumasa' } }];\n}\n// ---------------------------------------------------------------------------\n\nconst htmlBody = $input.all()[0].json.html || '';\nif (!htmlBody) throw new Error('No HTML body found in email.');\n\nconst hrefPattern = /href=\"(https:\\/\\/kyotogakuen1-my\\.sharepoint\\.com[^\"]+)\"/gi;\nconst links = [];\nlet match;\nwhile ((match = hrefPattern.exec(htmlBody)) !== null) {\n  links.push({ url: match[1], index: match.index });\n}\n\nif (links.length === 0) {\n  throw new Error('No SharePoint links found.');\n}\n\n// Check surrounding context around each link to identify campus.\n// We check AFTER the href too because the Halal link text (\"ハラルフレンドリー...\")\n// comes after its href, and we need \"ハラル\" to exclude it from Uzumasa.\nfunction getSurrounding(html, idx, before, after) {\n  var s = Math.max(0, idx - before);\n  var e = Math.min(html.length, idx + after);\n  return html.substring(s, e);\n}\n\nfunction isHalal(ctx) {\n  return ctx.indexOf('ハラル') !== -1 || ctx.indexOf('Halal') !== -1;\n}\n\n// Uzumasa: prefer English keyword (\"Uzumasa\"), fall back to Japanese (\"太秦\").\n// Exclude the Halal-friendly link whose context touches the Uzumasa header.\nvar uzumasaLink = null;\nfor (var pass = 0; pass < 2 && !uzumasaLink; pass++) {\n  var keyword = pass === 0 ? 'Uzumasa' : '太秦';\n  for (var i = 0; i < links.length && !uzumasaLink; i++) {\n    var ctx = getSurrounding(htmlBody, links[i].index, 200, 100);\n    if (ctx.indexOf(keyword) !== -1 && !isHalal(ctx)) {\n      uzumasaLink = links[i];\n    }\n  }\n}\n\nif (!uzumasaLink) {\n  throw new Error('No Uzumasa campus link found in email.');\n}\n\n// SharePoint hands the weekly menus out as viewer links\n// (\":b:/r/…/onedrive.aspx?id=…\"), and \"?download=1\" on those returns the\n// OneDrive page instead of the file. download.aspx with the server-relative path\n// is the endpoint that actually serves the PDF, so hand the fetcher that. Guest\n// links (\":b:/g/…\", used for the Halal menus) are left exactly as they are.\nfunction toDownloadUrl(u) {\n  // n8n's Code sandbox has no URL/URLSearchParams, so parse by hand: a viewer\n  // link's own \"id\" query parameter is the server-relative path of the file.\n  var m = u.match(/^https:\\/\\/([^/]+)\\/(?:.*\\/)?personal\\/([^/]+)\\/.+?[?&]id=([^&]+)/i);\n  if (!m) return u;\n  return 'https://' + m[1] + '/personal/' + m[2] +\n    '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(decodeURIComponent(m[3]));\n}\n\nreturn [\n  { pdfUrl: toDownloadUrl(uzumasaLink.url), campus: 'Uzumasa' },\n];"
+				"jsCode": "function decodeEntities(s) {\n  return String(s)\n    .replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ')\n    .replace(/&quot;/g, '\"').replace(/&#39;/g, \"'\")\n    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n    .replace(/&ndash;/g, '-').replace(/&mdash;/g, '-');\n}\nfunction stripTags(s) {\n  return decodeEntities(String(s).replace(/<[^>]*>/g, ' ')).replace(/\\s+/g, ' ').trim();\n}\n\n// --- Manual ingest path (webhook) -------------------------------------------\n// The weekly email is not always sent. When it is missing, feed this pipeline a\n// menu link instead of re-doing the extraction by hand:\n//\n//   curl -X POST http://192.168.40.53:5678/webhook/ingest-uzumasa \\\n//        -H 'Content-Type: application/json' \\\n//        -d '{\"token\":\"wfl-ingest-7f3a91c2\",\"url\":\"<menu link>\"}'\n//\n// Everything downstream (fetch, Gemini extraction, parser, replace-by-date\n// insert) is untouched, so the stored rows look exactly like a normal scrape.\nconst hookBody = ($json && $json.body) || null;\nif (hookBody && hookBody.url) {\n  if (hookBody.token !== 'wfl-ingest-7f3a91c2') {\n    throw new Error('Invalid token for webhook ingest');\n  }\n  return [{ json: { pdfUrl: String(hookBody.url), campus: 'Uzumasa' } }];\n}\n// ---------------------------------------------------------------------------\n\n// --- Email path: attachments first ------------------------------------------\n// The 2026-11-13 email carried the sheets as attachments (\"先端なびにて添付メニュー\n// 表をご覧ください\"), so this path stays: pick this campus's PDF out of the parts\n// and hand its attachment id to the download step.\nconst msg = $input.first().json;\nconst parts = [];\n(function walk(list) {\n  (list || []).forEach(function (p) {\n    if (p.parts) walk(p.parts);\n    if (p.filename && p.body && p.body.attachmentId) parts.push(p);\n  });\n})((msg.payload || {}).parts || []);\n\nconst wanted = parts.filter(function (p) { return /uzumasa|太秦/i.test(p.filename); });\nconst pick = wanted[0] || (parts.length === 1 ? parts[0] : null);\n\nif (pick) {\n  return [{\n    json: {\n      campus: 'Uzumasa',\n      messageId: msg.id,\n      attachmentId: pick.body.attachmentId,\n      fileName: pick.filename,\n      mimeType: pick.mimeType,\n    },\n  }];\n}\n// --- Portal links ------------------------------------------------------------\n// Since the 2026-11-20 email the menus are posted as public PDFs on the student\n// portal (https://sportal.c1.kuas.ac.jp/documents/d/students/…), so no Microsoft\n// session and no Playwright fetcher are involved any more. The anchor TEXT is the\n// reliable label; the slug's date is not (the Halal sheet keeps its upload date\n// while listing several weeks), so campus comes from the text, then the slug.\nconst htmlBody = ((($('Search Gmail').first().json || {}).html) || '');\nconst anchors = [];\nconst anchorRe = /<a\\b[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)<\\/a>/gi;\nlet am;\nwhile ((am = anchorRe.exec(htmlBody)) !== null) {\n  anchors.push({ url: decodeEntities(am[1]), text: stripTags(am[2]), index: am.index });\n}\n\nconst portalAnchors = anchors.filter(function (a) {\n  return /^https:\\/\\/sportal\\.c1\\.kuas\\.ac\\.jp\\//i.test(a.url);\n});\n// Anything the portal does not serve: fall back to a bare PDF link.\nconst candidates = portalAnchors.length\n  ? portalAnchors\n  : anchors.filter(function (a) { return /\\.pdf(\\?|#|$)/i.test(a.url); });\n\nfunction classify(a) {\n  for (let i = 0; i < 2; i++) {\n    const field = i === 0 ? a.text : a.url;\n    if (/halal|ハラル/i.test(field)) return 'halal';\n    if (/kameoka|亀岡/i.test(field)) return 'kameoka';\n    if (/uzumasa|太秦/i.test(field)) return 'uzumasa';\n  }\n  return null;\n}\n\nlet chosen = null;\nfor (let i = 0; i < candidates.length && !chosen; i++) {\n  if (classify(candidates[i]) === 'uzumasa') chosen = candidates[i];\n}\n// Oldest mails label nothing. With exactly two links and no campus word in\n// either, the non-Halal one is this campus's menu.\nif (!chosen && candidates.length === 2) {\n  const other = candidates.find(function (a) { return classify(a) === 'halal'; });\n  chosen = candidates.find(function (a) { return a !== other; }) || null;\n}\n\n\nif (chosen) {\n  return [{ json: { campus: 'Uzumasa', pdfUrl: chosen.url } }];\n}\n\nthrow new Error(\n  'No Uzumasa menu found: the email has no PDF attachment and no portal link. ' +\n    'Links seen: ' +\n    (candidates.map(function (a) { return a.text + ' -> ' + a.url; }).join(' | ') || 'none') +\n    (/kyotogakuen1-my\\.sharepoint\\.com/.test(htmlBody)\n      ? '. This mail still carries legacy SharePoint links, which are no longer fetched: ' +\n        'send the link to the ingest webhook instead.'\n      : '')\n);\n"
 			},
 			"id": "aeb3702d-5499-496b-a0e4-92e0501e0e6a",
 			"name": "Extract PDF URL",
@@ -99,11 +101,8 @@
 		},
 		{
 			"parameters": {
-				"method": "POST",
-				"url": "http://192.168.40.99:3456/fetch-pdf",
-				"sendBody": true,
-				"specifyBody": "json",
-				"jsonBody": "={ \"url\": \"{{ $json.pdfUrl }}\" }",
+				"method": "GET",
+				"url": "={{ $json.pdfUrl }}",
 				"options": {
 					"redirect": {
 						"redirect": {
@@ -113,7 +112,8 @@
 					"response": {
 						"response": {
 							"neverError": true,
-							"responseFormat": "json"
+							"responseFormat": "file",
+							"outputPropertyName": "data"
 						}
 					}
 				}
@@ -215,7 +215,7 @@
 		},
 		{
 			"parameters": {
-				"jsCode": "const responseData = $input.all()[0].json;\n\n// Gemini returns: candidates[0].content.parts[0].text\nconst parts = responseData.candidates?.[0]?.content?.parts;\nif (!parts || !parts[0]) throw new Error('No content in Gemini response');\n\nconst rawText = parts[0].text;\nif (!rawText) throw new Error('No text in Gemini response');\n\nconst campus = $('Prepare PDF for Extraction').all()[0].json.campus || 'Uzumasa';\n\nlet dishes;\ntry {\n  dishes = JSON.parse(rawText);\n} catch(e) {\n  const match = rawText.match(/```(?:json)?\\\\s*([\\\\s\\\\S]*?)```/);\n  if (match) {\n    dishes = JSON.parse(match[1].trim());\n  } else {\n    throw new Error('Parse failed: ' + e.message + '\\\\nRaw: ' + rawText.slice(0, 200));\n  }\n}\n\nif (!Array.isArray(dishes)) throw new Error('Not an array');\n\n// Staleness guard. On 2026-10-31 the subject line gained a campaign clause, the\n// Gmail search fell back to the previous week's email, and this workflow\n// re-wrote 2026-10-26..30 (as campus 'Unknown') while the week it was meant to\n// scrape was never stored - the bot had nothing to post on 2026-11-02. A weekly\n// menu is for the current or next week; anything older is a wrong email, so fail\n// loudly instead of writing it again.\nvar menuDates = dishes\n  .map(function (d) { return d.menu_date ? String(d.menu_date).slice(0, 10) : null; })\n  .filter(Boolean)\n  .sort();\nvar newestDate = menuDates[menuDates.length - 1];\nif (newestDate) {\n  var now = new Date();\n  var day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());\n  var earliest = day - 1 * 86400000;\n  var latest = day + 14 * 86400000;\n  var newest = new Date(newestDate + 'T00:00:00Z').getTime();\n  if (newest < earliest || newest > latest) {\n    throw new Error(\n      'Stale scrape: newest menu_date is ' + newestDate + ', expected ' +\n      new Date(earliest).toISOString().slice(0, 10) + '..' +\n      new Date(latest).toISOString().slice(0, 10) +\n      '. The Gmail search matched an old email - check the subject filter in \"Search Gmail\" against this week\\'s subject line.'\n    );\n  }\n}\nconst weekOf = dishes[0]?.menu_date || new Date().toISOString().slice(0, 10);\n\nreturn dishes\n  .filter(d => d.dish_name && d.dish_name.trim() !== '')\n  .map(d => ({\n    campus,\n    week_of: weekOf.slice(0, 10),\n    day_name: d.day_name || null,\n    menu_date: d.menu_date ? d.menu_date.slice(0, 10) : null,\n    category: d.category || null,\n    subcategory: d.subcategory || null,\n    dish_name: d.dish_name,\n    price: d.price ?? null,\n    allergens: d.allergens || null,\n    calories: d.calories || null,\n    protein: d.protein || null,\n    fat: d.fat || null,\n    sodium: d.sodium || null,\n  }));"
+				"jsCode": "const responseData = $input.all()[0].json;\n\n// Gemini returns: candidates[0].content.parts[0].text\nconst parts = responseData.candidates?.[0]?.content?.parts;\nif (!parts || !parts[0]) throw new Error('No content in Gemini response');\n\nconst rawText = parts[0].text;\nif (!rawText) throw new Error('No text in Gemini response');\n\nconst campus = $('Prepare PDF for Extraction').all()[0].json.campus || 'Uzumasa';\n\n// Gemini sometimes wraps the array in a ```json fence, or prefixes it with a\n// sentence. Strip that before parsing: a fenced reply used to abort the run\n// after the menu had already been fetched and paid for.\nlet text = String(rawText).trim();\nconst fence = text.match(/```(?:json)?\\s*([\\s\\S]*?)```/);\nif (fence) text = fence[1].trim();\nlet dishes;\ntry {\n  dishes = JSON.parse(text);\n} catch (e) {\n  throw new Error('Parse failed: ' + e.message + '\\nRaw: ' + rawText.slice(0, 200));\n}\n\nif (!Array.isArray(dishes)) throw new Error('Not an array');\n\n// Staleness guard. On 2026-10-31 the subject line gained a campaign clause, the\n// Gmail search fell back to the previous week's email, and this workflow\n// re-wrote 2026-10-26..30 (as campus 'Unknown') while the week it was meant to\n// scrape was never stored - the bot had nothing to post on 2026-11-02. A weekly\n// menu is for the current or next week; anything older is a wrong email, so fail\n// loudly instead of writing it again.\nvar menuDates = dishes\n  .map(function (d) { return d.menu_date ? String(d.menu_date).slice(0, 10) : null; })\n  .filter(Boolean)\n  .sort();\nvar newestDate = menuDates[menuDates.length - 1];\nif (newestDate) {\n  var now = new Date();\n  var day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());\n  var earliest = day - 1 * 86400000;\n  var latest = day + 14 * 86400000;\n  var newest = new Date(newestDate + 'T00:00:00Z').getTime();\n  if (newest < earliest || newest > latest) {\n    throw new Error(\n      'Stale scrape: newest menu_date is ' + newestDate + ', expected ' +\n      new Date(earliest).toISOString().slice(0, 10) + '..' +\n      new Date(latest).toISOString().slice(0, 10) +\n      '. The Gmail search matched an old email - check the subject filter in \"Search Gmail\" against this week\\'s subject line.'\n    );\n  }\n}\nconst weekOf = dishes[0]?.menu_date || new Date().toISOString().slice(0, 10);\n\nreturn dishes\n  .filter(d => d.dish_name && d.dish_name.trim() !== '')\n  .map(d => ({\n    campus,\n    week_of: weekOf.slice(0, 10),\n    day_name: d.day_name || null,\n    menu_date: d.menu_date ? d.menu_date.slice(0, 10) : null,\n    category: d.category || null,\n    subcategory: d.subcategory || null,\n    dish_name: d.dish_name,\n    price: d.price ?? null,\n    allergens: d.allergens || null,\n    calories: d.calories || null,\n    protein: d.protein || null,\n    fat: d.fat || null,\n    sodium: d.sodium || null,\n  }));"
 			},
 			"type": "n8n-nodes-base.code",
 			"typeVersion": 2,
@@ -256,6 +256,97 @@
 				300
 			],
 			"webhookId": "87e930ea-4282-4313-9de3-f5ac5b76aa6f"
+		},
+		{
+			"parameters": {
+				"url": "=https://gmail.googleapis.com/gmail/v1/users/me/messages/{{ $json.id }}?format=full",
+				"authentication": "predefinedCredentialType",
+				"nodeCredentialType": "gmailOAuth2",
+				"options": {}
+			},
+			"id": "75e44074-5b6e-4806-96c9-d497a5b3bd60",
+			"name": "Gmail: Get Full Message",
+			"type": "n8n-nodes-base.httpRequest",
+			"typeVersion": 4.2,
+			"position": [
+				200,
+				500
+			],
+			"credentials": {
+				"gmailOAuth2": {
+					"id": "vvndsCRY1TbNldCG",
+					"name": "Gmail account"
+				}
+			}
+		},
+		{
+			"parameters": {
+				"url": "=https://gmail.googleapis.com/gmail/v1/users/me/messages/{{ $json.messageId }}/attachments/{{ $json.attachmentId }}",
+				"authentication": "predefinedCredentialType",
+				"nodeCredentialType": "gmailOAuth2",
+				"options": {}
+			},
+			"id": "8ec89752-bf4a-4996-b022-503d48a5c2d7",
+			"name": "Download Attachment",
+			"type": "n8n-nodes-base.httpRequest",
+			"typeVersion": 4.2,
+			"position": [
+				600,
+				500
+			],
+			"credentials": {
+				"gmailOAuth2": {
+					"id": "vvndsCRY1TbNldCG",
+					"name": "Gmail account"
+				}
+			}
+		},
+		{
+			"parameters": {
+				"jsCode": "// The portal serves the PDF as a binary download; the older paths hand back base64.\nconst item = $input.first();\nlet base64Pdf = item.json && item.json.base64Pdf;\nif (!base64Pdf && item.json && item.json.data) {\n  base64Pdf = String(item.json.data).replace(/-/g, '+').replace(/_/g, '/');\n}\nif (!base64Pdf && item.binary && item.binary.data) {\n  const buf = await this.helpers.getBinaryDataBuffer(0, 'data');\n  base64Pdf = buf.toString('base64');\n}\nif (!base64Pdf) {\n  throw new Error('No PDF payload: the menu link returned an empty body');\n}\n\n// Never claim success for something that is not a PDF: a portal that starts\n// answering with a login page must fail loudly here, not in Gemini.\nconst magic = Buffer.from(String(base64Pdf).slice(0, 8), 'base64').toString('latin1');\nif (!magic.startsWith('%PDF')) {\n  throw new Error('Menu link did not return a PDF (body starts with \"' + magic.trim() + '\")');\n}\nreturn [{ json: Object.assign({}, item.json || {}, { base64Pdf: base64Pdf }) }];\n"
+			},
+			"id": "0c350338-1e6f-45f0-bec0-a5e855d2a547",
+			"name": "Decode PDF",
+			"type": "n8n-nodes-base.code",
+			"typeVersion": 2,
+			"position": [
+				800,
+				500
+			]
+		},
+		{
+			"parameters": {
+				"conditions": {
+					"options": {
+						"caseSensitive": true,
+						"leftValue": "",
+						"typeValidation": "strict",
+						"version": 2
+					},
+					"conditions": [
+						{
+							"id": "22a61684-f498-413f-b81b-e44ae5a45196",
+							"leftValue": "={{ $json.attachmentId }}",
+							"rightValue": "",
+							"operator": {
+								"type": "string",
+								"operation": "exists",
+								"singleValue": true
+							}
+						}
+					],
+					"combinator": "and"
+				},
+				"options": {}
+			},
+			"name": "Has Attachment?",
+			"type": "n8n-nodes-base.if",
+			"typeVersion": 2,
+			"id": "ba91a0a2-8c82-43a5-8081-73c3c1d2f732",
+			"position": [
+				400,
+				500
+			]
 		}
 	],
 	"pinData": {},
@@ -286,14 +377,7 @@
 			"main": [
 				[
 					{
-						"node": "Extract PDF URL",
-						"type": "main",
-						"index": 0
-					}
-				],
-				[
-					{
-						"node": "Notify: No Email Found",
+						"node": "Gmail: Get Full Message",
 						"type": "main",
 						"index": 0
 					}
@@ -304,7 +388,7 @@
 			"main": [
 				[
 					{
-						"node": "Download PDF",
+						"node": "Has Attachment?",
 						"type": "main",
 						"index": 0
 					}
@@ -315,7 +399,7 @@
 			"main": [
 				[
 					{
-						"node": "Prepare PDF for Extraction",
+						"node": "Decode PDF",
 						"type": "main",
 						"index": 0
 					}
@@ -376,6 +460,57 @@
 					}
 				]
 			]
+		},
+		"Gmail: Get Full Message": {
+			"main": [
+				[
+					{
+						"node": "Extract PDF URL",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Has Attachment?": {
+			"main": [
+				[
+					{
+						"node": "Download Attachment",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[
+					{
+						"node": "Download PDF",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Download Attachment": {
+			"main": [
+				[
+					{
+						"node": "Decode PDF",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
+		},
+		"Decode PDF": {
+			"main": [
+				[
+					{
+						"node": "Prepare PDF for Extraction",
+						"type": "main",
+						"index": 0
+					}
+				]
+			]
 		}
 	},
 	"active": true,
@@ -387,7 +522,7 @@
 		"timezone": "Asia/Tokyo",
 		"callerPolicy": "workflowsFromSameOwner"
 	},
-	"versionId": "2d7a59af-b526-46e3-ae14-14c3b5c2b9f9",
+	"versionId": "4c2043bb-3c54-4609-91cb-0f2ec642a4c8",
 	"meta": {
 		"templateCredsSetupCompleted": true
 	},

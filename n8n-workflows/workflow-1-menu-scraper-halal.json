@@ -33,7 +33,9 @@
 				"filters": {
 					"q": "subject:ランチメニュー newer_than:14d"
 				},
-				"options": {}
+				"options": {
+					"downloadAttachments": true
+				}
 			},
 			"id": "b1d2e3f4-a002-4002-8002-000000000002",
 			"name": "Search Gmail",
@@ -87,7 +89,7 @@
 		},
 		{
 			"parameters": {
-				"jsCode": "const htmlBody = $input.all()[0].json.html || '';\nif (!htmlBody) throw new Error('No HTML body found in email.');\n\nconst hrefPattern = /href=\"(https:\\/\\/kyotogakuen1-my\\.sharepoint\\.com[^\"]+)\"/gi;\nconst links = [];\nlet match;\nwhile ((match = hrefPattern.exec(htmlBody)) !== null) {\n  links.push({ url: match[1], index: match.index });\n}\n\nif (links.length === 0) {\n  throw new Error('No SharePoint links found.');\n}\n\n// Check surrounding context around each link to identify the Halal menu.\n// Prefer English keyword (\"Halal\") over Japanese (\"ハラル\") to get the English PDF.\nfunction getSurrounding(html, idx, before, after) {\n  var s = Math.max(0, idx - before);\n  var e = Math.min(html.length, idx + after);\n  return html.substring(s, e);\n}\n\n// Halal: prefer English keyword (\"Halal\"), fall back to Japanese (\"ハラル\")\nvar halalLink = null;\nfor (var pass = 0; pass < 2 && !halalLink; pass++) {\n  var keyword = pass === 0 ? 'Halal' : 'ハラル';\n  for (var i = 0; i < links.length && !halalLink; i++) {\n    var ctx = getSurrounding(htmlBody, links[i].index, 200, 100);\n    if (ctx.indexOf(keyword) !== -1) {\n      halalLink = links[i];\n    }\n  }\n}\n\nif (!halalLink) {\n  throw new Error('No Halal menu link found in email.');\n}\n\nreturn [\n  { pdfUrl: halalLink.url, campus: 'Uzumasa' },\n];"
+				"jsCode": "function decodeEntities(s) {\n  return String(s)\n    .replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ')\n    .replace(/&quot;/g, '\"').replace(/&#39;/g, \"'\")\n    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n    .replace(/&ndash;/g, '-').replace(/&mdash;/g, '-');\n}\nfunction stripTags(s) {\n  return decodeEntities(String(s).replace(/<[^>]*>/g, ' ')).replace(/\\s+/g, ' ').trim();\n}\n\n// --- Manual ingest path (webhook) -------------------------------------------\n// The weekly email is not always sent. When it is missing, feed this pipeline a\n// menu link instead of re-doing the extraction by hand:\n//\n//   curl -X POST http://192.168.40.53:5678/webhook/ingest-halal \\\n//        -H 'Content-Type: application/json' \\\n//        -d '{\"token\":\"wfl-ingest-7f3a91c2\",\"url\":\"<menu link>\"}'\n//\n// Everything downstream (fetch, Gemini extraction, parser, replace-by-date\n// insert) is untouched, so the stored rows look exactly like a normal scrape.\nconst hookBody = ($json && $json.body) || null;\nif (hookBody && hookBody.url) {\n  if (hookBody.token !== 'wfl-ingest-7f3a91c2') {\n    throw new Error('Invalid token for webhook ingest');\n  }\n  return [{ json: { pdfUrl: String(hookBody.url), campus: 'Uzumasa' } }];\n}\n// ---------------------------------------------------------------------------\n\n// --- Portal links ------------------------------------------------------------\n// Since the 2026-11-20 email the menus are posted as public PDFs on the student\n// portal (https://sportal.c1.kuas.ac.jp/documents/d/students/…), so no Microsoft\n// session and no Playwright fetcher are involved any more. The anchor TEXT is the\n// reliable label; the slug's date is not (the Halal sheet keeps its upload date\n// while listing several weeks), so campus comes from the text, then the slug.\nconst htmlBody = ($input.first().json.html) || ((($('Search Gmail').first().json || {}).html) || '');\nconst anchors = [];\nconst anchorRe = /<a\\b[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)<\\/a>/gi;\nlet am;\nwhile ((am = anchorRe.exec(htmlBody)) !== null) {\n  anchors.push({ url: decodeEntities(am[1]), text: stripTags(am[2]), index: am.index });\n}\n\nconst portalAnchors = anchors.filter(function (a) {\n  return /^https:\\/\\/sportal\\.c1\\.kuas\\.ac\\.jp\\//i.test(a.url);\n});\n// Anything the portal does not serve: fall back to a bare PDF link.\nconst candidates = portalAnchors.length\n  ? portalAnchors\n  : anchors.filter(function (a) { return /\\.pdf(\\?|#|$)/i.test(a.url); });\n\nfunction classify(a) {\n  for (let i = 0; i < 2; i++) {\n    const field = i === 0 ? a.text : a.url;\n    if (/halal|ハラル/i.test(field)) return 'halal';\n    if (/kameoka|亀岡/i.test(field)) return 'kameoka';\n    if (/uzumasa|太秦/i.test(field)) return 'uzumasa';\n  }\n  return null;\n}\n\nlet chosen = null;\nfor (let i = 0; i < candidates.length && !chosen; i++) {\n  if (classify(candidates[i]) === 'halal') chosen = candidates[i];\n}\n\n\nif (chosen) {\n  return [{ json: { campus: 'Uzumasa', pdfUrl: chosen.url } }];\n}\n\nthrow new Error(\n  'No Uzumasa menu found: the email has no PDF attachment and no portal link. ' +\n    'Links seen: ' +\n    (candidates.map(function (a) { return a.text + ' -> ' + a.url; }).join(' | ') || 'none') +\n    (/kyotogakuen1-my\\.sharepoint\\.com/.test(htmlBody)\n      ? '. This mail still carries legacy SharePoint links, which are no longer fetched: ' +\n        'send the link to the ingest webhook instead.'\n      : '')\n);\n"
 			},
 			"id": "b1d2e3f4-a004-4004-8004-000000000004",
 			"name": "Extract Halal PDF URL",
@@ -100,11 +102,8 @@
 		},
 		{
 			"parameters": {
-				"method": "POST",
-				"url": "http://192.168.40.99:3456/fetch-pdf",
-				"sendBody": true,
-				"specifyBody": "json",
-				"jsonBody": "={ \"url\": \"{{ $json.pdfUrl }}\" }",
+				"method": "GET",
+				"url": "={{ $json.pdfUrl }}",
 				"options": {
 					"redirect": {
 						"redirect": {
@@ -114,7 +113,8 @@
 					"response": {
 						"response": {
 							"neverError": true,
-							"responseFormat": "json"
+							"responseFormat": "file",
+							"outputPropertyName": "data"
 						}
 					}
 				}
@@ -173,7 +173,7 @@
 		},
 		{
 			"parameters": {
-				"jsCode": "const responseData = $input.all()[0].json;\n\nconst parts = responseData.candidates?.[0]?.content?.parts;\nif (!parts || !parts[0]) {\n  throw new Error(\n    'No content in Gemini response. finishReason=' +\n    responseData.candidates?.[0]?.finishReason +\n    ' promptFeedback=' + JSON.stringify(responseData.promptFeedback) +\n    ' error=' + JSON.stringify(responseData.error)\n  );\n}\nconst rawText = parts[0].text;\nif (!rawText) throw new Error('No text in Gemini response');\n\nconst campus = 'Uzumasa';\nconst weekOf = new Date().toISOString().slice(0, 10);\n\nlet dishes;\ntry {\n  dishes = JSON.parse(rawText);\n} catch(e) {\n  const match = rawText.match(/```(?:json)?\\s*([\\s\\S]*?)```/);\n  if (match) {\n    dishes = JSON.parse(match[1].trim());\n  } else {\n    throw new Error('Parse failed: ' + e.message + '\\\\nRaw: ' + rawText.slice(0, 200));\n  }\n}\nif (!Array.isArray(dishes)) throw new Error('Not an array');\n\nreturn dishes\n  .filter(d => d.dish_name && d.dish_name.trim() !== '')\n  .map(d => ({\n    campus,\n    week_of: weekOf,\n    day_name: d.day_name || null,\n    menu_date: d.menu_date ? d.menu_date.slice(0, 10) : null,\n    category: d.category || null,\n    subcategory: d.subcategory || null,\n    dish_name: d.dish_name,\n    allergens: d.allergens || null,\n    calories: d.calories || null,\n    protein: d.protein || null,\n    fat: d.fat || null,\n    sodium: d.sodium || null,\n  }));"
+				"jsCode": "const responseData = $input.all()[0].json;\n\nconst parts = responseData.candidates?.[0]?.content?.parts;\nif (!parts || !parts[0]) {\n  throw new Error(\n    'No content in Gemini response. finishReason=' +\n    responseData.candidates?.[0]?.finishReason +\n    ' promptFeedback=' + JSON.stringify(responseData.promptFeedback) +\n    ' error=' + JSON.stringify(responseData.error)\n  );\n}\nconst rawText = parts[0].text;\nif (!rawText) throw new Error('No text in Gemini response');\n\nconst campus = 'Uzumasa';\nconst weekOf = new Date().toISOString().slice(0, 10);\n\n// Gemini sometimes wraps the array in a ```json fence, or prefixes it with a\n// sentence. Strip that before parsing: a fenced reply used to abort the run\n// after the menu had already been fetched and paid for.\nlet text = String(rawText).trim();\nconst fence = text.match(/```(?:json)?\\s*([\\s\\S]*?)```/);\nif (fence) text = fence[1].trim();\nlet dishes;\ntry {\n  dishes = JSON.parse(text);\n} catch (e) {\n  throw new Error('Parse failed: ' + e.message + '\\nRaw: ' + rawText.slice(0, 200));\n}\n\nif (!Array.isArray(dishes)) throw new Error('Not an array');\n\n// The Halal sheet runs across the year end (… 12/24, then 1/5, 1/7), and the\n// model dates those January rows in the year it is looking at. A menu is never a\n// month old, so a date that far in the past belongs to the next year: without\n// this, 1/5 landed in menu_items as 2026-01-05.\nvar __today = new Date();\n__today.setUTCHours(0, 0, 0, 0);\nvar __staleCutoff = __today.getTime() - 30 * 86400000;\ndishes.forEach(function (d) {\n  if (!d.menu_date) return;\n  var __t = new Date(String(d.menu_date).slice(0, 10) + 'T00:00:00Z').getTime();\n  if (!isNaN(__t) && __t < __staleCutoff) {\n    var __rolled = new Date(__t);\n    __rolled.setUTCFullYear(__rolled.getUTCFullYear() + 1);\n    d.menu_date = __rolled.toISOString().slice(0, 10);\n  }\n});\n\n\nreturn dishes\n  .filter(d => d.dish_name && d.dish_name.trim() !== '')\n  .map(d => ({\n    campus,\n    week_of: weekOf,\n    day_name: d.day_name || null,\n    menu_date: d.menu_date ? d.menu_date.slice(0, 10) : null,\n    category: d.category || null,\n    subcategory: d.subcategory || null,\n    dish_name: d.dish_name,\n    allergens: d.allergens || null,\n    calories: d.calories || null,\n    protein: d.protein || null,\n    fat: d.fat || null,\n    sodium: d.sodium || null,\n  }));"
 			},
 			"id": "b1d2e3f4-a008-4008-8008-000000000008",
 			"name": "Claude Output Parser",
@@ -240,6 +240,36 @@
 				1112,
 				-128
 			]
+		},
+		{
+			"parameters": {
+				"jsCode": "// The portal serves the PDF as a binary download; the older paths hand back base64.\nconst item = $input.first();\nlet base64Pdf = item.json && item.json.base64Pdf;\nif (!base64Pdf && item.json && item.json.data) {\n  base64Pdf = String(item.json.data).replace(/-/g, '+').replace(/_/g, '/');\n}\nif (!base64Pdf && item.binary && item.binary.data) {\n  const buf = await this.helpers.getBinaryDataBuffer(0, 'data');\n  base64Pdf = buf.toString('base64');\n}\nif (!base64Pdf) {\n  throw new Error('No PDF payload: the menu link returned an empty body');\n}\n\n// Never claim success for something that is not a PDF: a portal that starts\n// answering with a login page must fail loudly here, not in Gemini.\nconst magic = Buffer.from(String(base64Pdf).slice(0, 8), 'base64').toString('latin1');\nif (!magic.startsWith('%PDF')) {\n  throw new Error('Menu link did not return a PDF (body starts with \"' + magic.trim() + '\")');\n}\nreturn [{ json: Object.assign({}, item.json || {}, { base64Pdf: base64Pdf }) }];\n"
+			},
+			"id": "0c350338-1e6f-45f0-bec0-a5e855d2a547",
+			"name": "Decode PDF",
+			"type": "n8n-nodes-base.code",
+			"typeVersion": 2,
+			"position": [
+				668,
+				-8
+			]
+		},
+		{
+			"parameters": {
+				"path": "ingest-halal",
+				"httpMethod": "POST",
+				"responseMode": "lastNode",
+				"options": {}
+			},
+			"id": "73a6ed76-6240-447a-b7ad-1ea09259983c",
+			"name": "Webhook (ingest)",
+			"type": "n8n-nodes-base.webhook",
+			"typeVersion": 2,
+			"position": [
+				-32,
+				112
+			],
+			"webhookId": "87e930ea-4282-4313-9de3-f5ac5b76aa6f"
 		}
 	],
 	"pinData": {},
@@ -299,7 +329,7 @@
 			"main": [
 				[
 					{
-						"node": "Prepare PDF for Claude",
+						"node": "Decode PDF",
 						"type": "main",
 						"index": 0
 					}
@@ -349,6 +379,30 @@
 					}
 				]
 			]
+		},
+		"Decode PDF": {
+			"main": [
+				[
+					{
+						"node": "Prepare PDF for Claude",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[]
+			]
+		},
+		"Webhook (ingest)": {
+			"main": [
+				[
+					{
+						"node": "Extract Halal PDF URL",
+						"type": "main",
+						"index": 0
+					}
+				],
+				[]
+			]
 		}
 	},
 	"active": true,
@@ -358,8 +412,8 @@
 		"callerPolicy": "workflowsFromSameOwner",
 		"availableInMCP": false
 	},
-	"versionId": "152e8e31-bb96-4733-938b-2bf336917aec",
-	"meta": null,
+	"versionId": "29bba797-0c90-4591-8997-a290065fe0ba",
+	"meta": {},
 	"id": "RKjiJCD6UhNQ3ygQ",
 	"tags": []
 }

@@ -26,6 +26,54 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   endpoint. The token is checked in the `Extract PDF URL` node and is committed
   with the workflow — it only permits writing that campus's menu rows.
 
+### Changed
+- **The menus moved to the student portal, so the SharePoint dance is gone.** The
+  2026-11-20 email linked `https://sportal.c1.kuas.ac.jp/documents/d/students/…`
+  instead of `…sharepoint.com/…`, and every run that morning died on it
+  (`no PDF attachment and no SharePoint link`, `No SharePoint links found`). Those
+  document URLs answer anonymously — measured 2026-11-21: `200 application/pdf`,
+  186 KB / 359 KB / 1.24 MB, `%PDF-1.7`, no cookies, no `User-Agent`, no warm-up
+  navigation — while only the portal *root* still redirects to
+  `login.microsoftonline.com`. All three scrapers now read the portal anchors
+  instead of the SharePoint ones: `Download PDF` is a plain
+  `GET {{ $json.pdfUrl }}` returning a binary file, and `Decode PDF` turns that
+  binary into the `base64Pdf` the extractor already expects. `Decode PDF` also
+  refuses anything that does not start with `%PDF`, so a portal that starts
+  answering with a login page fails loudly instead of feeding Gemini HTML.
+  Campus classification follows the anchor text (`Uzumasa Campus Menu`,
+  `Uzumasa Halal Friendly Menu`, `Kameoka Campus Menu`) before the slug, because
+  the Halal sheet keeps its upload date in the URL while listing several weeks.
+  The ingest webhooks take any link as-is, and a mail that still carries
+  SharePoint links fails with a message that says so.
+- **The Halal workflow gained a `Webhook (ingest)` trigger** (`/webhook/ingest-halal`)
+  so all three sheets can be fed a link the same way; it was the only one without.
+- **The committed workflow JSON is now the deployed one.** The Uzumasa and Kameoka
+  files in this repo were missing the attachment fallback that the live instance
+  has had since 2026-11-13 (`Gmail: Get Full Message`, `Has Attachment?`,
+  `Download Attachment`, `Decode PDF`), so importing them would have quietly
+  dropped a working code path. The attachment path is kept: the 2026-11-13 mail
+  carried the sheets as attachments rather than links.
+
+### Removed
+- `playwright-api/` (Express + Playwright fetcher, `save-session.js`,
+  `test-session.js`), `docs/sharepoint-session-renewal.md`, and the `menu-fetcher`
+  systemd service. Nothing authenticates against SharePoint any more, so there is
+  no browser session left to renew. The service is still in git history
+  (`git log -- playwright-api`) should the university ever move back.
+
+### Fixed
+- **A fenced Gemini reply aborted a run after the scrape had succeeded.** The
+  Uzumasa parser's ```json-fence fallback was written with double-escaped regexes
+  (`\\s`, `[\\s\\S]`), so it could never match and the run died on
+  `Unexpected token '`', "```json …"` — after the PDF had been fetched and the
+  model paid for. All three parsers now strip a ```json fence before parsing, and
+  the bogus fallback is gone.
+- **Halal dates across the new year were stored a year early.** The sheet lists
+  1/5 and 1/7 after 12/24; the model dated those rows `2026-01-05` / `2026-01-07`
+  and the backfill wrote them as two rows for last January. The Halal parser now
+  rolls a `menu_date` that is more than 30 days in the past forward by a year (a
+  menu is never a month old), and the two bad rows were deleted.
+
 ### Known issue
 - On a week whose Kameoka sheet has **no Live Kitchen section**, the prompt's
   fixed list of sections leads the model to report the ¥450 A La Carte bowl as a

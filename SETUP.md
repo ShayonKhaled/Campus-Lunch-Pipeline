@@ -1,17 +1,16 @@
 # Setup
 
-This guide walks through setting up the Campus Lunch Pipeline on a self-hosted environment. The instructions assume Proxmox as the infrastructure host and that services (n8n, Playwright API, PostgreSQL) run inside Debian/Ubuntu VMs or LXC containers provisioned on Proxmox.
+This guide walks through setting up the Campus Lunch Pipeline on a self-hosted environment. The instructions assume Proxmox as the infrastructure host and that services (n8n, PostgreSQL) run inside Debian/Ubuntu VMs or LXC containers provisioned on Proxmox.
 
 Summary (high level)
 - PostgreSQL: create database and run `database/schema.sql`.
-- Playwright API: install Node.js, Playwright, run `playwright-api` service and create a `storageState` via `save-session.js`.
-- n8n: import workflows and configure credentials (Gmail OAuth2, Anthropic API key, PostgreSQL, Discord webhook).
+- n8n: import workflows and configure credentials (Gmail OAuth2, Gemini API key, PostgreSQL, Discord webhook).
+- There is no fetcher service. The menu PDFs are public documents on the student portal, so n8n downloads them itself with an HTTP Request node.
 
 Prerequisites
-- A host with Node.js 18+ for Playwright API.
 - An n8n instance (v2.8+ recommended).
-- PostgreSQL database accessible by n8n and any API components.
-- A Discord webhook, Anthropic (Claude) API key, and a Gmail account for the scraper.
+- PostgreSQL database accessible by n8n.
+- A Discord webhook, a Gemini (Google AI Studio) API key, and a Gmail account for the scraper.
 
 1) Database
 
@@ -32,59 +31,41 @@ Notes:
 - If `schema.sql` contains `OWNER TO postgres`, run as a superuser or remove/adjust ownership lines.
 - For testing you can load example seed data (see `database/seed.sql` if present).
 
-2) Playwright API (menu-fetcher)
+2) n8n workflows
 
-2.1 Install
+2.1 Import
 
-On the machine intended to run Playwright (can be the same host as n8n or separate):
+In n8n: `Workflows` → `Import from file` → import `n8n-workflows/workflow-1-menu-scraper.json`,
+`n8n-workflows/workflow-1-menu-scraper-kameoka.json`,
+`n8n-workflows/workflow-1-menu-scraper-halal.json` and
+`n8n-workflows/workflow-2-discord-poster.json`.
 
-```bash
-cd playwright-api
-npm ci
-npx playwright install --with-deps
-```
-
-2.2 Create storage state (one-time/renewal step)
-
-Run the interactive helper to save a browser session that has permissions to fetch SharePoint files:
-
-```bash
-node save-session.js
-```
-
-Follow the browser login and complete MFA. Confirm `session.json` (the `SESSION_FILE`) was written and protect it.
-
-2.3 Run the service
-
-Development:
-
-```bash
-PORT=3456 node server.js
-```
-
-Systemd (example): create `/etc/systemd/system/menu-fetcher.service` (see `playwright-api/README.md`), then:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now menu-fetcher.service
-sudo journalctl -u menu-fetcher -f
-```
-
-3) n8n workflows
-
-3.1 Import
-
-In n8n: `Workflows` → `Import from file` → import `n8n-workflows/workflow-1-menu-scraper.json` and `workflow-2-discord-poster.json`.
-
-3.2 Configure credentials
+2.2 Configure credentials
 
 - Gmail OAuth2: create credentials in n8n and test Gmail search node.
-- Anthropic / Claude API key: add as credential and verify the Claude node returns JSON.
-- PostgreSQL: create credential to connect to `campus_lunch` database.
+- Gemini API key: add as a header credential (`x-goog-api-key`) for the `Extract Menu` / `Extract Menu (Gemini)` nodes and verify one returns JSON.
+- PostgreSQL: create credential to connect to the `campus_lunch` database.
 - Discord webhook: add as credential or store webhook URL in n8n credentials (do not hardcode in the JSON files).
 
-3.3 Test runs
+2.3 Test runs
 
-- Run `workflow-1-menu-scraper` manually with a known SharePoint PDF URL and verify the Playwright API returns `base64Pdf` and Claude returns parsed JSON.
+- Open this week's menu email, copy the portal link for a campus, and post it to that
+  campus's ingest webhook — this exercises fetch, extraction, parse and insert in one go:
+
+```bash
+curl -X POST http://<n8n-host>:5678/webhook/ingest-uzumasa \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"wfl-ingest-7f3a91c2","url":"https://sportal.c1.kuas.ac.jp/documents/d/students/<doc>"}'
+```
+
 - Run `workflow-2-discord-poster` manually (or feed it sample data) and confirm Discord receives the formatted message.
 
+3) Notes on the menu source
+
+- The weekly email links each campus menu as a document on
+  `https://sportal.c1.kuas.ac.jp/documents/d/students/…`. Those document URLs answer
+  anonymously with `application/pdf` (verified 2026-11-21); only the portal root
+  redirects to `login.microsoftonline.com`.
+- Before 2026-11-20 the same email linked SharePoint (`kyotogakuen1-my.sharepoint.com`)
+  files that needed an authenticated browser session. That fetcher
+  (`playwright-api/`) has been removed; see `CHANGELOG.md` if you ever need it back.
